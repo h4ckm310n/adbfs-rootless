@@ -35,6 +35,20 @@ If you want to trigger a media rescan after every operation, use the option `-o 
 
     ./adbfs -o rescan ~/droid
 
+### Root Mode
+
+For elevated file system access, you can enable root mode. This requires:
+- A rooted Android device
+- The `su` command available on the device
+
+To enable root mode:
+
+    ./adbfs -o root ~/droid
+    # or
+    ./adbfs --root ~/droid
+
+**Note:** Root mode will automatically check if root access is available and fail gracefully if the device is not rooted or `su` is not available.
+
 Have fun!
 
 ## MacOS

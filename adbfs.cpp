@@ -103,7 +103,7 @@ void shell_escape_command(string&);
 void adb_shell_escape_command(string&);
 queue<string> adb_push(const string&, const string&);
 queue<string> adb_pull(const string&, const string&);
-queue<string> adb_shell(const string&, bool);
+queue<string> adb_shell(const string&, bool, bool);
 queue<string> shell(const string&);
 
 static const char PERMISSION_ERR_MSG[] = ": Permission denied";
@@ -131,14 +131,18 @@ bool touch_gnu_mode = true;
 
 struct adb_config {
     bool rescan;
+    bool use_root;           // Enable root mode for elevated permissions
 };
 
 static struct fuse_opt adb_opts[] = {
     { "rescan", offsetof(struct adb_config, rescan), true },
+    { "root", offsetof(struct adb_config, use_root), true },
+    { "--root", offsetof(struct adb_config, use_root), true },
     FUSE_OPT_END
 };
 
 static struct adb_config adbfs_conf;
+bool global_use_root = false;  // Global root mode flag
 
 /**
    Return the result of executing the given command string, using
@@ -156,6 +160,24 @@ queue<string> shell(const string& command)
 }
 
 /**
+   Check if root access is available on the Android device.
+   
+   @return true if root access is available, false otherwise
+ */
+bool check_root_access()
+{
+    // Check if su command is available by testing if we can get root shell
+    // We use "id" command to check if we can get root privileges
+    queue<string> output = adb_shell("id", false, true);
+    if (output.empty()) {
+        return false;  // No response from su command
+    }
+    
+    // Check if the output indicates we have root (uid=0)
+    return output.front().find("uid=0") != string::npos;
+}
+
+/**
    Return the result of executing the given command on the Android
    device using adb.
 
@@ -166,13 +188,19 @@ queue<string> shell(const string& command)
    @see exec_command.
    @todo perhaps avoid use of local shell to simplify escaping.
  */
-queue<string> adb_shell(const string& command, bool getStderr = false)
+queue<string> adb_shell(const string& command, bool getStderr = false, bool use_root = false)
 {
     string actual_command;
     actual_command.assign(command);
     //adb_shell_escape_command(actual_command);
-    actual_command.insert(0, "adb shell \"");
-    actual_command.append("\"");
+    if (use_root) {
+        actual_command.insert(0, "adb shell \"su -c '");
+        actual_command.append("'\"");
+        cout << "--*-- Root mode enabled for command: " << command << endl;
+    } else {
+        actual_command.insert(0, "adb shell \"");
+        actual_command.append("\"");
+    }
     if (getStderr) actual_command.append(" 2>&1");
     return exec_command(actual_command);
 }
@@ -323,7 +351,7 @@ queue<string> adb_rescan_file(const string& remote_path)
     cmd.assign("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://");
     cmd.append(remote_path);
     cmd.append("'");
-    return adb_shell(cmd);
+    return adb_shell(cmd, false, global_use_root);
 }
 
 /**
@@ -335,7 +363,7 @@ queue<string> adb_rescan_dir_removed(const string& remote_path)
     cmd.assign("am broadcast -a android.intent.action.MEDIA_UNMOUNTED -d 'file://");
     cmd.append(remote_path);
     cmd.append("'");
-    return adb_shell(cmd);
+    return adb_shell(cmd, false, global_use_root);
 }
 
 /**
@@ -432,7 +460,7 @@ static int adb_getattr(const char *path, struct stat *stbuf)
         string command = "ls -l -a -d '";
         command.append(path_string);
         command.append("'");
-        output = adb_shell(command, true);
+        output = adb_shell(command, true, global_use_root);
         if (output.empty()) return -EAGAIN; /* no phone */
         // error format: "/sbin/healthd: Permission denied"
         if (
@@ -599,7 +627,7 @@ static int adb_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     string command = "ls -l -a '";
     command.append(path_string);
     command.append("'");
-    output = adb_shell(command);
+    output = adb_shell(command, false, global_use_root);
 
     /* cannot tell between "no phone" and "empty directory" */
     cout << "found files: " << output.size() << endl;
@@ -672,7 +700,7 @@ static int adb_open(const char *path, struct fuse_file_info *fi)
         command.append(path_string);
         command.append("'");
         cout << command<<"\n";
-        output = adb_shell(command);
+        output = adb_shell(command, false, global_use_root);
         vector<string> output_chunk = make_array(output.front());
         if (!is_valid_ls_output(output_chunk[0])) {
           return -ENOENT;
@@ -723,7 +751,7 @@ static int adb_write(const char *path, const char *buf, size_t size, off_t offse
     int res = pwrite(fd, buf, size, offset);
     //close(fd);
     //adb_push(local_path_string,path_string);
-    //adb_shell("sync");
+    //adb_shell("sync", false, global_use_root);
     if (res == -1)
         res = -errno;
     return res;
@@ -749,7 +777,7 @@ static int adb_flush(const char *path, struct fuse_file_info *fi) {
     if (filePendingWrite[fd]) {
         filePendingWrite[fd] = false;
         adb_push(local_path_string, path_string);
-        adb_shell("sync");
+        adb_shell("sync", false, global_use_root);
         if (adbfs_conf.rescan) adb_rescan_file(path_string);
     }
     return 0;
@@ -827,7 +855,7 @@ static int adb_utimens(const char *path, const struct timespec ts[2]) {
     }
     cout << command<<"\n";
     queue<string> output;
-    output = adb_shell(command, true);
+    output = adb_shell(command, true, global_use_root);
     if (!output.empty()) {
         string front = output.front();
         while (!output.empty()) {
@@ -906,7 +934,7 @@ static int adb_mknod(const char *path, mode_t mode, dev_t rdev) {
     shell_escape_path(local_path_string);
 
     adb_push(local_path_string,path_string);
-    adb_shell("sync");
+    adb_shell("sync", false, global_use_root);
 
     invalidateCache(path_string);
 
@@ -929,7 +957,7 @@ static int adb_mkdir(const char *path, mode_t mode) {
     command.assign("mkdir '");
     command.append(path_string);
     command.append("'");
-    adb_shell(command);
+    adb_shell(command, false, global_use_root);
     invalidateCache(path_string);
     return 0;
 }
@@ -956,7 +984,7 @@ static int adb_rename(const char *from, const char *to) {
     command.append(to_string);
     command.append("'");
     cout << "Renaming " << from << " to " << to <<"\n";
-    adb_shell(command);
+    adb_shell(command, false, global_use_root);
     if (adbfs_conf.rescan) {
         adb_rescan_file(from);
         adb_rescan_file(to);
@@ -983,7 +1011,7 @@ static int adb_rmdir(const char *path) {
     string command = "rmdir '";
     command.append(path_string);
     command.append("'");
-    adb_shell(command);
+    adb_shell(command, false, global_use_root);
     if (adbfs_conf.rescan) adb_rescan_dir_removed(path_string);
     invalidateCache(path_string);
 
@@ -1007,7 +1035,7 @@ static int adb_unlink(const char *path) {
     string command = "rm '";
     command.append(path_string);
     command.append("'");
-    adb_shell(command);
+    adb_shell(command, false, global_use_root);
     if (adbfs_conf.rescan) adb_rescan_file(path_string);
     invalidateCache(path_string);
     unlink(local_path_string.c_str());
@@ -1034,7 +1062,7 @@ static int adb_readlink(const char *path, char *buf, size_t size)
         string command = "ls -l -a -d '";
         command.append(path_string);
         command.append("'");
-        output = adb_shell(command);
+        output = adb_shell(command, false, global_use_root);
         if (output.empty())
             return -EINVAL;
         // error format: "/sbin/healthd: Permission denied"
@@ -1114,11 +1142,21 @@ int main(int argc, char *argv[])
     adbfs_oper.rmdir = adb_rmdir;
     adbfs_oper.unlink = adb_unlink;
     adbfs_oper.readlink = adb_readlink;
-    adb_shell("ls");
+    adb_shell("ls", false, global_use_root);
 
     struct fuse_args args = FUSE_ARGS_INIT(argc, argv);
     memset(&adbfs_conf, 0, sizeof(adbfs_conf));
     fuse_opt_parse(&args, &adbfs_conf, adb_opts, NULL);
+    global_use_root = adbfs_conf.use_root;  // Set global flag
+    
+    // Check root permissions if root mode is enabled
+    if (global_use_root) {
+        if (!check_root_access()) {
+            cerr << "Error: Root mode requested but device not rooted or su not available" << endl;
+            return 1;
+        }
+        cout << "--*-- Root mode enabled successfully" << endl;
+    }
 
     return fuse_main(args.argc, args.argv, &adbfs_oper, NULL);
 }

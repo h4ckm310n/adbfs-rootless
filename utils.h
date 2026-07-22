@@ -63,6 +63,8 @@ vector<string> make_array(const string&, const string&);
 
 string& string_replacer(string&, const string&, const string&);
 
+bool check_root_access();
+
 vector<string> make_array(const string& data, const string& delimiters = " "){
     vector<string> result;
     if (data.size() < 1) return result;
